@@ -14,12 +14,19 @@ var porch_bounce := OmniLight3D.new()
 var env := Environment.new()
 var probe_ext := ReflectionProbe.new()
 var probe_int := ReflectionProbe.new()
-var dust_motes: CPUParticles3D
+
+# --- Animated Surroundings ---
+var snow_flurries: CPUParticles3D
+var ground_mist: CPUParticles3D
+var chimney_smoke: CPUParticles3D
 var grass: MultiMeshInstance3D
+var shrubs_mm: MultiMeshInstance3D
 var pine_foliage_mm: MultiMeshInstance3D
 var pine_trunk_mm: MultiMeshInstance3D
 var oak_foliage_mm: MultiMeshInstance3D
 var oak_trunk_mm: MultiMeshInstance3D
+var birds: Array[Dictionary] = []
+
 var lamps: Array[OmniLight3D] = []
 var lamp_bases: Array[float] = []
 var doors: Array = []
@@ -33,6 +40,7 @@ var glass_mats: Array[StandardMaterial3D] = []
 var grass_shader_mat: ShaderMaterial
 var pine_foliage_mat: ShaderMaterial
 var oak_foliage_mat: ShaderMaterial
+var shrub_foliage_mat: ShaderMaterial
 var ground_mat: ShaderMaterial
 
 # --- Textures (Generated Assets) ---
@@ -53,6 +61,8 @@ var tex_wood_normal: Texture2D
 var tex_stone_normal: Texture2D
 var tex_ground_albedo: Texture2D
 var tex_ground_normal: Texture2D
+var tex_smoke_puff: Texture2D
+var tex_snowflake: Texture2D
 
 # --- Gameplay & Input State ---
 var got := 0
@@ -80,7 +90,6 @@ var door_btn_ring: Panel
 var gear_btn: TextureButton
 var joy_base: TextureRect
 var joy_knob: TextureRect
-var joy_home := Vector2.ZERO
 var menu_overlay: ColorRect
 var menu: PanelContainer
 var preset_btns: Array[Button] = []
@@ -90,7 +99,7 @@ var toggle_reflections: CheckButton
 var toggle_wind: CheckButton
 var toggle_fps60: CheckButton
 
-# --- Graphics Settings (Default: High/RTX-tuned for smooth 60 FPS) ---
+# --- Graphics Settings (Default: Cold RDR2 RTX-tuned for smooth 60 FPS) ---
 var quality := 3 # 0=Low, 1=Mid, 2=High, 3=RTX
 var opt_shadows := true
 var opt_bloom := true
@@ -130,6 +139,8 @@ func _load_assets() -> void:
 	tex_stone_normal = load("res://assets/textures/stone_normal.png")
 	tex_ground_albedo = load("res://assets/textures/ground_albedo.png")
 	tex_ground_normal = load("res://assets/textures/ground_normal.png")
+	tex_smoke_puff = load("res://assets/textures/smoke_puff.png")
+	tex_snowflake = load("res://assets/textures/snowflake.png")
 
 
 func _load_settings() -> void:
@@ -171,7 +182,7 @@ func _mesh(mesh: Mesh, mat: Material, pos: Vector3, parent: Node = self) -> Mesh
 	return mi
 
 
-# --- Shaders (Godot 4.8 Mobile-friendly, fast 60 FPS) ---
+# --- Shaders (RDR2 Cold Alpine Palette, Godot 4.8 Mobile 60 FPS) ---
 
 func _make_ground_material() -> ShaderMaterial:
 	var sh := Shader.new()
@@ -181,8 +192,8 @@ render_mode diffuse_burley, specular_schlick_ggx;
 
 uniform sampler2D albedo_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D normal_tex : hint_normal, filter_linear_mipmap, repeat_enable;
-uniform float normal_depth = 0.85;
-uniform float uv_scale = 0.22;
+uniform float normal_depth = 1.05;
+uniform float uv_scale = 0.24;
 
 varying vec3 wpos;
 
@@ -192,33 +203,57 @@ float seg_dist(vec2 p, vec2 a, vec2 b) {
 	return length(pa - ba * h);
 }
 
+float hash21(vec2 p) {
+	return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+float vnoise(vec2 p) {
+	vec2 i = floor(p), f = fract(p);
+	f = f * f * (3.0 - 2.0 * f);
+	float a = hash21(i), b = hash21(i + vec2(1.0, 0.0));
+	float c = hash21(i + vec2(0.0, 1.0)), d = hash21(i + vec2(1.0, 1.0));
+	return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
 void vertex() {
 	wpos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
 
 void fragment() {
 	vec2 uv = wpos.xz * uv_scale;
-	vec3 col = texture(albedo_tex, uv).rgb;
-	vec3 col_macro = texture(albedo_tex, wpos.xz * 0.045).rgb;
-	col = mix(col, col_macro * vec3(1.06, 1.02, 0.90), 0.32);
+	vec3 tex_col = texture(albedo_tex, uv).rgb;
+	float luma = dot(tex_col, vec3(0.299, 0.587, 0.114));
+	// Cold desaturated RDR2 alpine forest floor (damp moss, slate soil, pine needles)
+	vec3 cold_ground = mix(vec3(luma) * vec3(0.82, 0.90, 0.96), tex_col * vec3(0.70, 0.78, 0.74), 0.45);
+	float macro = vnoise(wpos.xz * 0.09) * 0.65 + vnoise(wpos.xz * 0.27) * 0.35;
 
-	// Soft winding dirt footpath leading from spawn toward the front porch stairs
-	float wiggle = sin(wpos.z * 0.45) * 0.45;
-	vec2 p = vec2(wpos.x + wiggle * 0.4, wpos.z);
-	float d_path = seg_dist(p, vec2(2.3, 12.0), vec2(2.2, 2.2));
-	float d_porch = length(vec2((wpos.x - 0.5) * 0.65, wpos.z + 4.5));
-	float path_mask = smoothstep(2.1, 0.65, d_path) * smoothstep(-0.5, 2.2, wpos.z);
-	float clearing = smoothstep(10.5, 3.8, d_porch);
-	vec3 dirt_col = vec3(0.32, 0.23, 0.14) * (0.85 + 0.3 * col_macro.r);
+	// Winding damp muddy footpath from spawn toward front porch stairs
+	float wiggle = sin(wpos.z * 0.44) * 0.42;
+	vec2 p = vec2(wpos.x + wiggle * 0.38, wpos.z);
+	float d_path = seg_dist(p, vec2(2.3, 13.0), vec2(2.2, 2.2));
+	float path_mask = smoothstep(2.0, 0.55, d_path) * smoothstep(-0.2, 2.1, wpos.z);
+	float puddle = smoothstep(0.62, 0.80, vnoise(wpos.xz * 0.72)) * path_mask;
+	vec3 mud_col = vec3(0.16, 0.14, 0.13) * (0.85 + 0.3 * luma);
 
-	col = mix(col, mix(col, dirt_col, 0.55), clearing * 0.45);
-	col = mix(col, dirt_col * 1.12, path_mask * 0.85);
+	// Light patchy frost & snow dusting around clearing & beneath trees
+	float porch_clear = smoothstep(2.6, 8.5, length(vec2((wpos.x - 0.5) * 0.75, wpos.z + 4.8)));
+	float snow_noise = vnoise(wpos.xz * 0.18 + vec2(3.1, 1.7)) * 0.6 + vnoise(wpos.xz * 0.55) * 0.4;
+	float snow_mask = smoothstep(0.50, 0.72, snow_noise + porch_clear * 0.18) * (1.0 - path_mask * 0.92);
+	vec3 snow_col = vec3(0.74, 0.79, 0.85) * (0.90 + 0.14 * macro);
+
+	vec3 col = mix(cold_ground, mud_col, path_mask * 0.86);
+	col = mix(col, snow_col, snow_mask * 0.72);
+	col = mix(col, vec3(0.11, 0.13, 0.15), puddle * 0.55);
 
 	ALBEDO = col;
-	ROUGHNESS = mix(0.86, 0.72, path_mask * 0.6);
-	SPECULAR = mix(0.38, 0.48, path_mask * 0.5);
+	// Wet mud & shallow frost puddles catch cold overcast sky reflections (RDR2 look!)
+	float rough = mix(0.84, 0.42, path_mask * 0.72);
+	rough = mix(rough, 0.10, puddle);
+	rough = mix(rough, 0.66, snow_mask * 0.55);
+	ROUGHNESS = rough;
+	SPECULAR = mix(0.42, 0.88, max(puddle, snow_mask * 0.35));
 	NORMAL_MAP = texture(normal_tex, uv).rgb;
-	NORMAL_MAP_DEPTH = normal_depth;
+	NORMAL_MAP_DEPTH = normal_depth * (1.0 - puddle * 0.82);
 }
 """
 	var sm := ShaderMaterial.new()
@@ -234,10 +269,11 @@ func _make_grass_material() -> ShaderMaterial:
 shader_type spatial;
 render_mode cull_disabled, diffuse_burley, specular_schlick_ggx;
 
-uniform vec3 base_color : source_color = vec3(0.11, 0.15, 0.05);
-uniform vec3 tip_color : source_color = vec3(0.52, 0.46, 0.18);
-uniform vec3 sun_dir = vec3(-0.58, 0.38, 0.72);
-uniform float wind_strength = 0.12;
+uniform vec3 base_color : source_color = vec3(0.08, 0.11, 0.09);
+uniform vec3 tip_color : source_color = vec3(0.32, 0.38, 0.34);
+uniform vec3 frost_color : source_color = vec3(0.68, 0.74, 0.80);
+uniform vec3 sun_dir = vec3(-0.5, 0.47, 0.72);
+uniform float wind_strength = 0.16;
 
 varying float h_fac;
 varying float inst_var;
@@ -246,20 +282,24 @@ void vertex() {
 	vec3 wp = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	h_fac = clamp(1.0 - UV.y, 0.0, 1.0);
 	inst_var = fract(sin(dot(wp.xz, vec2(12.9898, 78.233))) * 43758.5453);
-	float sway = sin(TIME * 1.9 + wp.x * 0.45 + wp.z * 0.35 + inst_var * 6.283) * wind_strength;
-	float gust = sin(TIME * 0.7 + wp.x * 0.14) * wind_strength * 0.6;
-	VERTEX.x += (sway + gust) * h_fac * h_fac;
-	VERTEX.z += sway * 0.45 * h_fac * h_fac;
+	// Rolling alpine gusts sweeping across the cold clearing
+	float gust_wave = sin(TIME * 0.85 + wp.x * 0.16 + wp.z * 0.11) * 0.5 + 0.5;
+	float sway = sin(TIME * 2.2 + wp.x * 0.48 + wp.z * 0.36 + inst_var * 6.283);
+	float bend = (sway * 0.65 + gust_wave * 1.15) * wind_strength * h_fac * h_fac;
+	VERTEX.x += bend;
+	VERTEX.z += bend * 0.52;
+	VERTEX.y -= abs(bend) * 0.22;
 }
 
 void fragment() {
-	vec3 c = mix(base_color, tip_color * (0.85 + 0.3 * inst_var), pow(h_fac, 1.15));
-	ALBEDO = c;
-	ROUGHNESS = 0.68;
-	SPECULAR = 0.35;
-	// Subtle golden-hour backlit translucency
-	float sss = pow(max(dot(-VIEW, normalize(sun_dir)), 0.0), 3.0) * h_fac * 0.42;
-	BACKLIGHT = tip_color * (0.35 + sss);
+	vec3 c = mix(base_color, tip_color * (0.86 + 0.26 * inst_var), pow(h_fac, 1.05));
+	// Light frost on taller blade tips
+	float frost = smoothstep(0.62, 1.0, h_fac) * smoothstep(0.55, 0.95, inst_var) * 0.52;
+	ALBEDO = mix(c, frost_color, frost);
+	ROUGHNESS = mix(0.72, 0.50, frost);
+	SPECULAR = 0.42;
+	float sss = pow(max(dot(-VIEW, normalize(sun_dir)), 0.0), 3.0) * h_fac * 0.35;
+	BACKLIGHT = vec3(0.42, 0.52, 0.58) * (0.24 + sss);
 }
 """
 	var sm := ShaderMaterial.new()
@@ -267,7 +307,7 @@ void fragment() {
 	return sm
 
 
-func _make_foliage_material(tex: Texture2D, tint: Color, sss_color: Color, wind: float) -> ShaderMaterial:
+func _make_foliage_material(tex: Texture2D, tint: Color, sss_color: Color, wind: float, snow_amt: float) -> ShaderMaterial:
 	var sh := Shader.new()
 	sh.code = """
 shader_type spatial;
@@ -275,34 +315,45 @@ render_mode cull_disabled, depth_draw_opaque, diffuse_burley, specular_schlick_g
 
 uniform sampler2D leaf_tex : source_color, filter_linear_mipmap, repeat_disable;
 uniform vec3 tint_color : source_color = vec3(1.0);
-uniform vec3 sss_tint : source_color = vec3(0.45, 0.48, 0.16);
-uniform vec3 sun_dir = vec3(-0.58, 0.38, 0.72);
-uniform float wind_amp = 0.09;
-uniform float alpha_cut = 0.42;
+uniform vec3 sss_tint : source_color = vec3(0.32, 0.46, 0.44);
+uniform vec3 sun_dir = vec3(-0.5, 0.47, 0.72);
+uniform float wind_amp = 0.14;
+uniform float snow_amount = 0.38;
+uniform float alpha_cut = 0.40;
 
 varying float inst_hue;
+varying float world_up;
 
 void vertex() {
 	vec3 wp = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	inst_hue = fract(sin(dot(wp.xz, vec2(37.17, 91.53))) * 15731.3);
 	float tip = clamp(1.0 - UV.y, 0.0, 1.0);
-	float sway = sin(TIME * 1.35 + wp.x * 0.32 + wp.z * 0.28 + inst_hue * 6.283 + VERTEX.y * 0.35);
-	float gust = sin(TIME * 0.55 + wp.x * 0.1 + wp.z * 0.12) * 0.5;
-	VERTEX.x += (sway + gust) * wind_amp * tip * (0.45 + 0.55 * clamp(VERTEX.y / 8.0, 0.0, 1.0));
-	VERTEX.z += sway * 0.65 * wind_amp * tip;
+	float h_w = clamp(VERTEX.y / 6.5, 0.25, 1.0);
+	float gust = sin(TIME * 0.72 + wp.x * 0.12 + wp.z * 0.09) * 0.65 + 0.35;
+	float sway = sin(TIME * 1.8 + wp.x * 0.30 + wp.z * 0.24 + inst_hue * 6.283 + VERTEX.y * 0.32);
+	float disp = (sway * 0.7 + gust * 0.85) * wind_amp * tip * h_w;
+	VERTEX.x += disp;
+	VERTEX.z += disp * 0.62;
+	VERTEX.y += cos(TIME * 2.1 + inst_hue * 6.283 + VERTEX.x) * wind_amp * 0.16 * tip;
+	vec3 wn = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+	world_up = clamp(wn.y, 0.0, 1.0);
 }
 
 void fragment() {
 	vec4 tx = texture(leaf_tex, UV);
 	ALPHA = tx.a;
 	ALPHA_SCISSOR_THRESHOLD = alpha_cut;
-	float warm = mix(0.88, 1.14, inst_hue);
-	vec3 col = tx.rgb * tint_color * vec3(warm, mix(0.92, 1.08, inst_hue), mix(0.94, 0.88, inst_hue));
+	float luma = dot(tx.rgb, vec3(0.299, 0.587, 0.114));
+	vec3 cooled = mix(vec3(luma) * vec3(0.76, 0.88, 0.94), tx.rgb, 0.58);
+	vec3 col = cooled * tint_color * mix(0.86, 1.12, inst_hue);
+	// Realistic frost/snow dusting settling gently on upward-facing branch tips
+	float snow = smoothstep(0.45, 0.88, world_up) * smoothstep(0.08, 0.72, 1.0 - UV.y) * snow_amount;
+	col = mix(col, vec3(0.76, 0.82, 0.88), snow);
 	ALBEDO = col;
-	ROUGHNESS = 0.62;
-	SPECULAR = 0.32;
+	ROUGHNESS = mix(0.64, 0.52, snow);
+	SPECULAR = mix(0.36, 0.55, snow);
 	float back = pow(max(dot(-VIEW, normalize(sun_dir)), 0.0), 2.5);
-	BACKLIGHT = sss_tint * (0.28 + back * 0.55) * tx.g;
+	BACKLIGHT = sss_tint * (0.22 + back * 0.45) * (0.4 + 0.6 * tx.g);
 }
 """
 	var sm := ShaderMaterial.new()
@@ -311,6 +362,7 @@ void fragment() {
 	sm.set_shader_parameter("tint_color", tint)
 	sm.set_shader_parameter("sss_tint", sss_color)
 	sm.set_shader_parameter("wind_amp", wind)
+	sm.set_shader_parameter("snow_amount", snow_amt)
 	return sm
 
 
@@ -335,10 +387,9 @@ func _add_tube(st: SurfaceTool, pts: Array, radii: Array, segs: int, v_scale: fl
 		for j in segs + 1:
 			var a := TAU * float(j) / float(segs)
 			var nrm := side * cos(a) + fwd * sin(a)
-			# Subtle root flare flutes at base
 			var flute := 1.0
 			if i == 0:
-				flute = 1.0 + 0.16 * sin(a * 4.0)
+				flute = 1.0 + 0.18 * sin(a * 4.0)
 			ring.append(p_cur + nrm * r * flute)
 			norms.append(nrm)
 		rings.append([ring, norms, float(i) / float(n - 1) * v_scale])
@@ -350,34 +401,31 @@ func _add_tube(st: SurfaceTool, pts: Array, radii: Array, segs: int, v_scale: fl
 			var u1 := float(j + 1) / float(segs)
 			var v0: float = r0[2]
 			var v1: float = r1[2]
-			# Triangle 1
 			st.set_normal(r0[1][j]); st.set_uv(Vector2(u0, v0)); st.add_vertex(r0[0][j])
 			st.set_normal(r1[1][j]); st.set_uv(Vector2(u0, v1)); st.add_vertex(r1[0][j])
 			st.set_normal(r1[1][j + 1]); st.set_uv(Vector2(u1, v1)); st.add_vertex(r1[0][j + 1])
-			# Triangle 2
 			st.set_normal(r0[1][j]); st.set_uv(Vector2(u0, v0)); st.add_vertex(r0[0][j])
 			st.set_normal(r1[1][j + 1]); st.set_uv(Vector2(u1, v1)); st.add_vertex(r1[0][j + 1])
 			st.set_normal(r0[1][j + 1]); st.set_uv(Vector2(u1, v0)); st.add_vertex(r0[0][j + 1])
 
 
 func _add_curved_card(st: SurfaceTool, xf: Transform3D, width: float, length: float, arch: float, v_fold: float) -> void:
-	# 2x2 grid card gently arched lengthwise and V-folded crosswise so it never looks flat!
 	var us := [0.0, 0.5, 1.0]
-	var vs := [0.0, 0.5, 1.0] # v=0 tip (UV.y=0), v=1 base stem (UV.y=1)
+	var vs := [0.0, 0.5, 1.0]
 	var grid: Array = []
 	var ngrid: Array = []
 	for iy in 3:
 		var row: Array[Vector3] = []
 		var nrow: Array[Vector3] = []
-		var t_len: float = 1.0 - vs[iy] # 0 at base, 1 at tip
+		var t_len: float = 1.0 - vs[iy]
 		var droop_y := -arch * (t_len * t_len)
 		for ix in 3:
-			var side := (us[ix] - 0.5) * 2.0 # -1..1
+			var side := (us[ix] - 0.5) * 2.0
 			var lx := side * width * 0.5
 			var lz := t_len * length
 			var ly := droop_y + absf(side) * v_fold
 			row.append(xf * Vector3(lx, ly, lz))
-			var n_local := Vector3(-side * 0.28, 0.92, -0.22 * t_len).normalized()
+			var n_local := Vector3(-side * 0.25, 0.94, -0.20 * t_len).normalized()
 			nrow.append((xf.basis * n_local).normalized())
 		grid.append(row)
 		ngrid.append(nrow)
@@ -408,57 +456,50 @@ func _build_pine_meshes() -> Array:
 	rng.seed = 101
 	var st_trunk := SurfaceTool.new()
 	st_trunk.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var trunk_pts: Array[Vector3] = [
+	var trunk_pts := [
 		Vector3(0.0, -0.25, 0.0),
-		Vector3(0.03, 1.8, 0.02),
-		Vector3(-0.04, 4.2, -0.02),
-		Vector3(0.05, 6.8, 0.04),
-		Vector3(0.0, 9.2, 0.0),
-		Vector3(0.0, 10.6, 0.0),
+		Vector3(0.03, 1.9, 0.02),
+		Vector3(-0.04, 4.4, -0.02),
+		Vector3(0.05, 7.1, 0.04),
+		Vector3(0.0, 9.6, 0.0),
+		Vector3(0.0, 11.2, 0.0),
 	]
-	var trunk_r: Array[float] = [0.38, 0.27, 0.21, 0.14, 0.075, 0.035]
-	_add_tube(st_trunk, trunk_pts, trunk_r, 8, 4.5)
+	_add_tube(st_trunk, trunk_pts, [0.40, 0.28, 0.21, 0.14, 0.075, 0.032], 8, 4.8)
 
-	# Add 4 lower weathered branch stubs for silhouette realism
-	for i in 4:
+	# Weathered lower deadwood stubs (classic tall Grizzlies pine silhouette)
+	for i in 5:
 		var a := rng.randf() * TAU
-		var by := rng.randf_range(1.9, 3.6)
-		var dir := Vector3(cos(a), -0.18, sin(a))
-		var b_pts: Array[Vector3] = [
+		var by := rng.randf_range(1.7, 3.8)
+		var dir := Vector3(cos(a), -0.22, sin(a))
+		_add_tube(st_trunk, [
 			Vector3(0, by, 0),
-			Vector3(0, by, 0) + dir * 0.65,
-			Vector3(0, by, 0) + dir * 1.25 + Vector3(0, 0.12, 0),
-		]
-		_add_tube(st_trunk, b_pts, [0.06, 0.035, 0.015], 5, 1.2)
+			Vector3(0, by, 0) + dir * 0.72,
+			Vector3(0, by, 0) + dir * 1.38 + Vector3(0, 0.14, 0),
+		], [0.06, 0.035, 0.015], 5, 1.2)
 
 	var st_leaf := SurfaceTool.new()
 	st_leaf.begin(Mesh.PRIMITIVE_TRIANGLES)
-	# 7 tiered drooping whorls of arched photorealistic spruce boughs
 	var tiers := [
-		{"y": 2.4, "n": 6, "w": 2.35, "l": 2.95, "pitch": 0.42, "arch": 0.85},
-		{"y": 3.7, "n": 6, "w": 2.20, "l": 2.65, "pitch": 0.36, "arch": 0.72},
-		{"y": 5.0, "n": 5, "w": 1.98, "l": 2.30, "pitch": 0.28, "arch": 0.60},
-		{"y": 6.2, "n": 5, "w": 1.72, "l": 1.95, "pitch": 0.18, "arch": 0.46},
-		{"y": 7.4, "n": 4, "w": 1.44, "l": 1.60, "pitch": 0.06, "arch": 0.34},
-		{"y": 8.5, "n": 4, "w": 1.12, "l": 1.25, "pitch": -0.12, "arch": 0.22},
-		{"y": 9.4, "n": 3, "w": 0.84, "l": 1.05, "pitch": -0.35, "arch": 0.12},
+		{"y": 2.4, "n": 6, "w": 2.45, "l": 3.05, "pitch": 0.44, "arch": 0.88},
+		{"y": 3.8, "n": 6, "w": 2.26, "l": 2.75, "pitch": 0.36, "arch": 0.74},
+		{"y": 5.1, "n": 5, "w": 2.02, "l": 2.38, "pitch": 0.28, "arch": 0.62},
+		{"y": 6.4, "n": 5, "w": 1.78, "l": 2.02, "pitch": 0.18, "arch": 0.48},
+		{"y": 7.6, "n": 4, "w": 1.48, "l": 1.68, "pitch": 0.06, "arch": 0.34},
+		{"y": 8.8, "n": 4, "w": 1.15, "l": 1.30, "pitch": -0.14, "arch": 0.22},
+		{"y": 9.9, "n": 3, "w": 0.86, "l": 1.10, "pitch": -0.36, "arch": 0.12},
 	]
 	for ti in tiers.size():
 		var t: Dictionary = tiers[ti]
 		var n_b: int = t.n
-		var base_a := ti * 0.67
+		var base_a := ti * 0.69
 		for bi in n_b:
 			var a := base_a + TAU * float(bi) / float(n_b) + rng.randf_range(-0.18, 0.18)
 			var y: float = t.y + rng.randf_range(-0.22, 0.22)
-			var basis := Basis(Vector3.UP, a)
-			basis = basis * Basis(Vector3.RIGHT, t.pitch + rng.randf_range(-0.10, 0.10))
-			basis = basis * Basis(Vector3.FORWARD, rng.randf_range(-0.14, 0.14))
-			var xf := Transform3D(basis, Vector3(0.0, y, 0.0))
-			_add_curved_card(st_leaf, xf, t.w * rng.randf_range(0.88, 1.14), t.l * rng.randf_range(0.88, 1.12), t.arch, 0.22)
-	# Upright crown spire (3 crossed vertical sprays)
+			var basis := Basis(Vector3.UP, a) * Basis(Vector3.RIGHT, t.pitch + rng.randf_range(-0.10, 0.10)) * Basis(Vector3.FORWARD, rng.randf_range(-0.14, 0.14))
+			_add_curved_card(st_leaf, Transform3D(basis, Vector3(0.0, y, 0.0)), t.w * rng.randf_range(0.88, 1.14), t.l * rng.randf_range(0.88, 1.12), t.arch, 0.24)
 	for ci in 3:
 		var cb := Basis(Vector3.UP, TAU * float(ci) / 3.0) * Basis(Vector3.RIGHT, -1.42)
-		_add_curved_card(st_leaf, Transform3D(cb, Vector3(0.0, 9.5, 0.0)), 1.05, 1.85, 0.08, 0.12)
+		_add_curved_card(st_leaf, Transform3D(cb, Vector3(0.0, 10.0, 0.0)), 1.08, 1.92, 0.08, 0.12)
 
 	st_trunk.generate_tangents()
 	return [st_trunk.commit(), st_leaf.commit()]
@@ -469,17 +510,15 @@ func _build_oak_meshes() -> Array:
 	rng.seed = 202
 	var st_trunk := SurfaceTool.new()
 	st_trunk.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var trunk_pts: Array[Vector3] = [
+	_add_tube(st_trunk, [
 		Vector3(0.0, -0.25, 0.0),
 		Vector3(0.05, 1.2, 0.03),
 		Vector3(-0.04, 2.5, -0.05),
 		Vector3(0.02, 3.6, 0.04),
-	]
-	_add_tube(st_trunk, trunk_pts, [0.42, 0.30, 0.24, 0.16], 8, 2.5)
+	], [0.42, 0.30, 0.24, 0.16], 8, 2.5)
 
 	var st_leaf := SurfaceTool.new()
 	st_leaf.begin(Mesh.PRIMITIVE_TRIANGLES)
-	# 4 diverging main limbs with lush airy broadleaf canopy clusters
 	var limb_dirs := [
 		Vector3(0.75, 0.85, 0.28).normalized(),
 		Vector3(-0.72, 0.90, 0.35).normalized(),
@@ -496,36 +535,38 @@ func _build_oak_meshes() -> Array:
 		anchor_pts.append(tip)
 		anchor_pts.append(mid + Vector3(0, 0.6, 0))
 
-	# Cluster curved leaf cards organically around limb tips + crown
 	for ap in anchor_pts:
-		var count := 3
-		for ci in count:
-			var yaw_a := rng.randf() * TAU
-			var pitch_a := rng.randf_range(-0.75, 0.35)
-			var roll_a := rng.randf_range(-0.35, 0.35)
+		for ci in 3:
+			var b := Basis(Vector3.UP, rng.randf() * TAU) * Basis(Vector3.RIGHT, rng.randf_range(-0.75, 0.35)) * Basis(Vector3.FORWARD, rng.randf_range(-0.35, 0.35))
 			var offset := Vector3(rng.randf_range(-0.45, 0.45), rng.randf_range(-0.25, 0.5), rng.randf_range(-0.45, 0.45))
-			var b := Basis(Vector3.UP, yaw_a) * Basis(Vector3.RIGHT, pitch_a) * Basis(Vector3.FORWARD, roll_a)
-			var cw := rng.randf_range(2.15, 2.85)
-			var cl := rng.randf_range(2.10, 2.80)
-			_add_curved_card(st_leaf, Transform3D(b, ap + offset), cw, cl, 0.28, 0.24)
+			_add_curved_card(st_leaf, Transform3D(b, ap + offset), rng.randf_range(2.15, 2.85), rng.randf_range(2.10, 2.80), 0.28, 0.24)
 
 	st_trunk.generate_tangents()
 	return [st_trunk.commit(), st_leaf.commit()]
 
 
+func _build_shrub_mesh() -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for i in 5:
+		var a := TAU * float(i) / 5.0
+		var b := Basis(Vector3.UP, a) * Basis(Vector3.RIGHT, -0.58)
+		_add_curved_card(st, Transform3D(b, Vector3(0.0, 0.05, 0.0)), 1.05, 1.15, 0.32, 0.16)
+	return st.commit()
+
+
 func _build_grass_blade_mesh() -> ArrayMesh:
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	# Crossed tuft of 3 gracefully tapered curved blades (looks much fuller at low count!)
 	for i in 3:
 		var a := TAU * float(i) / 3.0
 		var b := Basis(Vector3.UP, a)
-		var lean := 0.07
-		var p0l := b * Vector3(-0.045, 0.0, 0.0)
-		var p0r := b * Vector3(0.045, 0.0, 0.0)
-		var p1l := b * Vector3(-0.030, 0.20, lean * 0.4)
-		var p1r := b * Vector3(0.030, 0.20, lean * 0.4)
-		var p2 := b * Vector3(0.0, 0.42, lean * 1.5)
+		var lean := 0.08
+		var p0l := b * Vector3(-0.048, 0.0, 0.0)
+		var p0r := b * Vector3(0.048, 0.0, 0.0)
+		var p1l := b * Vector3(-0.032, 0.22, lean * 0.45)
+		var p1r := b * Vector3(0.032, 0.22, lean * 0.45)
+		var p2 := b * Vector3(0.0, 0.46, lean * 1.55)
 		var n := b * Vector3(0.0, 0.35, 0.93).normalized()
 		st.set_normal(n); st.set_uv(Vector2(0, 1)); st.add_vertex(p0l)
 		st.set_normal(n); st.set_uv(Vector2(1, 1)); st.add_vertex(p0r)
@@ -542,9 +583,9 @@ func _build_grass_blade_mesh() -> ArrayMesh:
 func _build_mountain_ring() -> MeshInstance3D:
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var segs := 64
-	var inner_r := 68.0
-	var outer_r := 125.0
+	var segs := 72
+	var inner_r := 66.0
+	var outer_r := 128.0
 	var rows := 4
 	var grid: Array = []
 	for ir in rows:
@@ -556,16 +597,16 @@ func _build_mountain_ring() -> MeshInstance3D:
 			var n1 := sin(a * 3.0 + 0.4) * 0.5 + 0.5
 			var n2 := sin(a * 7.0 - 1.1) * 0.5 + 0.5
 			var n3 := sin(a * 13.0 + 2.3) * 0.5 + 0.5
-			var ridge := (n1 * 0.52 + n2 * 0.30 + n3 * 0.18)
+			var ridge := (n1 * 0.50 + n2 * 0.30 + n3 * 0.20)
 			var h := 0.0
 			if ir == 0:
 				h = -1.5
 			elif ir == 1:
-				h = 5.5 + ridge * 9.0
+				h = 7.0 + ridge * 11.0
 			elif ir == 2:
-				h = 14.0 + ridge * 24.0
+				h = 18.0 + ridge * 28.0
 			else:
-				h = 2.0 + ridge * 8.0
+				h = 3.0 + ridge * 9.0
 			row.append(Vector3(cos(a) * rad, h, sin(a) * rad - 5.0))
 		grid.append(row)
 	for ir in rows - 1:
@@ -583,7 +624,7 @@ func _build_mountain_ring() -> MeshInstance3D:
 	st.generate_normals()
 	var mat := StandardMaterial3D.new()
 	mat.vertex_color_use_as_albedo = true
-	mat.roughness = 0.96
+	mat.roughness = 0.92
 	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	var mi := MeshInstance3D.new()
 	mi.mesh = st.commit()
@@ -594,8 +635,43 @@ func _build_mountain_ring() -> MeshInstance3D:
 
 
 func _ridge_col(h: float) -> Color:
-	var t := clampf((h + 1.0) / 34.0, 0.0, 1.0)
-	return Color(0.14, 0.16, 0.14).lerp(Color(0.32, 0.28, 0.30), clampf(t * 1.4, 0.0, 1.0)).lerp(Color(0.62, 0.56, 0.54), maxf(0.0, t - 0.68) * 2.2)
+	# RDR2 Ambarino slate rock rising to snow-capped peaks
+	var t := clampf((h + 1.0) / 40.0, 0.0, 1.0)
+	return Color(0.14, 0.18, 0.22).lerp(Color(0.28, 0.33, 0.38), clampf(t * 1.4, 0.0, 1.0)).lerp(Color(0.76, 0.81, 0.87), maxf(0.0, t - 0.56) * 2.1)
+
+
+func _spawn_birds() -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 808
+	var wing_mat := _mat(Color(0.06, 0.07, 0.09), 0.9)
+	wing_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	var body_mesh := BoxMesh.new()
+	body_mesh.size = Vector3(0.14, 0.08, 0.52)
+	var wing_mesh := BoxMesh.new()
+	wing_mesh.size = Vector3(0.68, 0.03, 0.26)
+	for i in 7:
+		var root := Node3D.new()
+		var body := _mesh(body_mesh, wing_mat, Vector3.ZERO, root)
+		body.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		var lw_pivot := Node3D.new()
+		var rw_pivot := Node3D.new()
+		var lw := _mesh(wing_mesh, wing_mat, Vector3(-0.34, 0.0, 0.0), lw_pivot)
+		var rw := _mesh(wing_mesh, wing_mat, Vector3(0.34, 0.0, 0.0), rw_pivot)
+		lw.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		rw.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		root.add_child(lw_pivot)
+		root.add_child(rw_pivot)
+		add_child(root)
+		birds.append({
+			"node": root,
+			"lw": lw_pivot,
+			"rw": rw_pivot,
+			"radius": rng.randf_range(16.0, 34.0),
+			"height": rng.randf_range(14.0, 26.0),
+			"speed": rng.randf_range(0.14, 0.26) * (1.0 if i % 2 == 0 else -1.0),
+			"phase": rng.randf() * TAU,
+			"flap": rng.randf_range(4.2, 6.2),
+		})
 
 
 func _multi_transforms(count: int, r_min: float, r_max: float, s_min: float, s_max: float, seed_val: int, keep_clear_pad := 5.6) -> Array[Transform3D]:
@@ -610,7 +686,6 @@ func _multi_transforms(count: int, r_min: float, r_max: float, s_min: float, s_m
 		var p := Vector3(cos(a) * d, 0.0, sin(a) * d - 5.0)
 		if absf(p.x) < keep_clear_pad and p.z > -18.0 and p.z < 6.5:
 			continue
-		# Keep spawn walking path clear
 		if absf(p.x - 2.3) < 2.2 and p.z > 1.5 and p.z < 12.5:
 			continue
 		var s := rng.randf_range(s_min, s_max)
@@ -637,17 +712,31 @@ func _spawn_mm(mesh: Mesh, mat: Material, xforms: Array[Transform3D], cast_shado
 	return mi
 
 
+func _make_particle_quad_mat(tex: Texture2D, col: Color, additive := false) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	m.billboard_keep_scale = true
+	m.vertex_color_use_as_albedo = true
+	m.albedo_texture = tex
+	m.albedo_color = col
+	if additive:
+		m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	return m
+
+
 func _build_world() -> void:
-	# --- Golden-Hour Atmospheric Sky (RTX-like sunset glow) ---
+	# --- RDR2 Cold Overcast Alpine Sky ---
 	var sky_mat := ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Color(0.16, 0.30, 0.56)
-	sky_mat.sky_horizon_color = Color(1.0, 0.65, 0.36)
-	sky_mat.sky_curve = 0.14
-	sky_mat.sky_energy_multiplier = 1.15
-	sky_mat.ground_horizon_color = Color(0.68, 0.46, 0.28)
-	sky_mat.ground_bottom_color = Color(0.12, 0.10, 0.08)
-	sky_mat.sun_angle_max = 18.0
-	sky_mat.sun_curve = 0.09
+	sky_mat.sky_top_color = Color(0.22, 0.29, 0.38)
+	sky_mat.sky_horizon_color = Color(0.64, 0.70, 0.76)
+	sky_mat.sky_curve = 0.22
+	sky_mat.sky_energy_multiplier = 1.05
+	sky_mat.ground_horizon_color = Color(0.46, 0.51, 0.56)
+	sky_mat.ground_bottom_color = Color(0.14, 0.16, 0.18)
+	sky_mat.sun_angle_max = 26.0
+	sky_mat.sun_curve = 0.25
 	var sky := Sky.new()
 	sky.sky_material = sky_mat
 	sky.radiance_size = Sky.RADIANCE_SIZE_256
@@ -655,66 +744,68 @@ func _build_world() -> void:
 	env.background_mode = Environment.BG_SKY
 	env.sky = sky
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_sky_contribution = 0.85
-	env.ambient_light_energy = 0.72
+	env.ambient_light_sky_contribution = 0.90
+	env.ambient_light_energy = 0.85
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
-	env.tonemap_exposure = 1.03
-	env.tonemap_white = 5.5
+	env.tonemap_exposure = 1.04
+	env.tonemap_white = 6.0
 
 	env.glow_enabled = true
 	env.glow_normalized = true
-	env.glow_intensity = 0.58
-	env.glow_strength = 0.90
-	env.glow_bloom = 0.16
-	env.glow_hdr_threshold = 0.92
+	env.glow_intensity = 0.52
+	env.glow_strength = 0.85
+	env.glow_bloom = 0.14
+	env.glow_hdr_threshold = 0.95
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SOFTLIGHT
 
+	# Low-lying cold valley mist (authentic RDR2 Grizzlies/Big Valley atmosphere)
 	env.fog_enabled = true
-	env.fog_light_color = Color(0.90, 0.66, 0.42)
-	env.fog_light_energy = 0.88
-	env.fog_density = 0.0068
-	env.fog_height = 1.5
-	env.fog_height_density = 0.14
-	env.fog_sun_scatter = 0.65
-	env.fog_sky_affect = 0.18
+	env.fog_light_color = Color(0.60, 0.67, 0.74)
+	env.fog_light_energy = 0.96
+	env.fog_density = 0.0115
+	env.fog_height = 2.4
+	env.fog_height_density = 0.22
+	env.fog_sun_scatter = 0.42
+	env.fog_sky_affect = 0.35
 
+	# Crisp desaturated cinematic RDR2 color grade
 	env.adjustment_enabled = true
-	env.adjustment_contrast = 1.10
-	env.adjustment_saturation = 1.08
-	env.adjustment_brightness = 1.02
+	env.adjustment_contrast = 1.14
+	env.adjustment_saturation = 0.78
+	env.adjustment_brightness = 1.01
 
 	var we := WorldEnvironment.new()
 	we.environment = env
 	add_child(we)
 
-	# --- Key Sun Light (Golden Hour) ---
-	sun.rotation_degrees = Vector3(-21, 42, 0)
-	sun.light_color = Color(1.0, 0.78, 0.50)
-	sun.light_energy = 2.05
+	# --- Pale Cold Winter Sun ---
+	sun.rotation_degrees = Vector3(-28, 35, 0)
+	sun.light_color = Color(0.84, 0.90, 1.0)
+	sun.light_energy = 1.75
 	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
 	sun.shadow_bias = 0.04
 	sun.shadow_normal_bias = 1.35
-	sun.shadow_blur = 1.15
+	sun.shadow_blur = 1.35
 	add_child(sun)
 
-	# --- Fake RTGI Sky-Bounce Fill Light (cool shadow fill, zero shadow cost!) ---
-	sky_fill.rotation_degrees = Vector3(-50, -138, 0)
-	sky_fill.light_color = Color(0.45, 0.62, 0.92)
-	sky_fill.light_energy = 0.34
+	# --- Cool Overcast Sky-Bounce GI Fill (zero shadow cost!) ---
+	sky_fill.rotation_degrees = Vector3(-52, -145, 0)
+	sky_fill.light_color = Color(0.46, 0.58, 0.76)
+	sky_fill.light_energy = 0.52
 	sky_fill.shadow_enabled = false
 	add_child(sky_fill)
 
-	# --- Warm Porch Ground-Bounce Fill (zero shadow cost!) ---
-	porch_bounce.position = Vector3(1.5, 1.4, 2.2)
-	porch_bounce.light_color = Color(1.0, 0.72, 0.42)
-	porch_bounce.light_energy = 0.65
-	porch_bounce.omni_range = 9.0
-	porch_bounce.omni_attenuation = 1.4
+	# --- Subtle Warm Lantern Spill on Front Porch (cold-outside vs warm-cabin contrast!) ---
+	porch_bounce.position = Vector3(1.1, 1.8, 1.2)
+	porch_bounce.light_color = Color(1.0, 0.60, 0.26)
+	porch_bounce.light_energy = 0.95
+	porch_bounce.omni_range = 7.0
+	porch_bounce.omni_attenuation = 1.45
 	porch_bounce.shadow_enabled = false
 	add_child(porch_bounce)
 
-	# --- Dual Single-Shot Reflection Probes (RTX-like specular reflections at 0 ms/frame!) ---
+	# --- Dual Single-Shot Reflection Probes (RTX-like reflections at 0 ms/frame!) ---
 	probe_ext.position = Vector3(0.0, 3.2, -5.5)
 	probe_ext.size = Vector3(28.0, 14.0, 30.0)
 	probe_ext.update_mode = ReflectionProbe.UPDATE_ONCE
@@ -730,11 +821,11 @@ func _build_world() -> void:
 	probe_int.box_projection = true
 	probe_int.intensity = 1.05
 	probe_int.ambient_mode = ReflectionProbe.AMBIENT_COLOR
-	probe_int.ambient_color = Color(0.32, 0.21, 0.12)
-	probe_int.ambient_color_energy = 0.75
+	probe_int.ambient_color = Color(0.32, 0.20, 0.11)
+	probe_int.ambient_color_energy = 0.80
 	add_child(probe_int)
 
-	# --- Rich PBR Terrain with Dirt Footpath Shader ---
+	# --- Damp Cold Forest Terrain w/ Mud Puddles & Light Frost ---
 	var plane := PlaneMesh.new()
 	plane.size = Vector2(260, 260)
 	ground_mat = _make_ground_material()
@@ -747,82 +838,144 @@ func _build_world() -> void:
 	floor_body.add_child(cs)
 	add_child(floor_body)
 
-	# --- Wind-Animated Grass Tufts ---
+	# --- Wind-Animated Frosted Meadow Grass ---
 	grass_shader_mat = _make_grass_material()
-	var grass_xforms := _multi_transforms(4800, 3.2, 30.0, 0.75, 1.45, 77, 5.1)
+	var grass_xforms := _multi_transforms(4800, 3.2, 30.0, 0.78, 1.50, 77, 5.1)
 	grass = _spawn_mm(_build_grass_blade_mesh(), grass_shader_mat, grass_xforms, false)
 
-	# --- Photorealistic Multi-Species Forest (NO cone trees!) ---
+	# --- Frosted Multi-Species Alpine Forest (Animated Swaying Trees!) ---
 	var bark_mat := StandardMaterial3D.new()
 	bark_mat.albedo_texture = tex_bark_albedo
+	bark_mat.albedo_color = Color(0.76, 0.78, 0.82)
 	bark_mat.normal_enabled = true
 	bark_mat.normal_texture = tex_bark_normal
-	bark_mat.normal_scale = 1.35
-	bark_mat.roughness = 0.88
+	bark_mat.normal_scale = 1.45
+	bark_mat.roughness = 0.78
 
-	pine_foliage_mat = _make_foliage_material(tex_pine_bough, Color(0.95, 1.0, 0.90), Color(0.38, 0.48, 0.18), 0.11)
-	oak_foliage_mat = _make_foliage_material(tex_oak_leaf, Color(1.02, 0.98, 0.86), Color(0.68, 0.56, 0.18), 0.14)
 	var sun_to_sky := sun.basis.z.normalized()
+	pine_foliage_mat = _make_foliage_material(tex_pine_bough, Color(0.68, 0.80, 0.78), Color(0.28, 0.42, 0.40), 0.14, 0.42)
+	oak_foliage_mat = _make_foliage_material(tex_oak_leaf, Color(0.72, 0.78, 0.70), Color(0.42, 0.48, 0.44), 0.17, 0.24)
+	shrub_foliage_mat = _make_foliage_material(tex_pine_bough, Color(0.62, 0.74, 0.70), Color(0.24, 0.36, 0.34), 0.18, 0.36)
 	grass_shader_mat.set_shader_parameter("sun_dir", sun_to_sky)
 	pine_foliage_mat.set_shader_parameter("sun_dir", sun_to_sky)
 	oak_foliage_mat.set_shader_parameter("sun_dir", sun_to_sky)
+	shrub_foliage_mat.set_shader_parameter("sun_dir", sun_to_sky)
 
 	var pine_pair := _build_pine_meshes()
-	var pine_xforms := _multi_transforms(135, 11.5, 58.0, 0.78, 1.48, 303, 7.6)
+	var pine_xforms := _multi_transforms(145, 11.2, 58.0, 0.82, 1.52, 303, 7.6)
 	pine_trunk_mm = _spawn_mm(pine_pair[0], bark_mat, pine_xforms, true)
 	pine_foliage_mm = _spawn_mm(pine_pair[1], pine_foliage_mat, pine_xforms, true)
 
 	var oak_pair := _build_oak_meshes()
-	var oak_xforms := _multi_transforms(48, 13.0, 52.0, 0.82, 1.32, 404, 8.8)
+	var oak_xforms := _multi_transforms(45, 13.0, 52.0, 0.82, 1.32, 404, 8.8)
 	oak_trunk_mm = _spawn_mm(oak_pair[0], bark_mat, oak_xforms, true)
 	oak_foliage_mm = _spawn_mm(oak_pair[1], oak_foliage_mat, oak_xforms, true)
 
-	# --- Scattered Forest Boulders ---
+	# --- Swaying Understory Evergreen Shrubs / Ferns ---
+	var shrub_xforms := _multi_transforms(110, 6.2, 34.0, 0.65, 1.35, 606, 5.2)
+	shrubs_mm = _spawn_mm(_build_shrub_mesh(), shrub_foliage_mat, shrub_xforms, false)
+
+	# --- Wet Slate Forest Boulders ---
 	var rock_mesh := SphereMesh.new()
 	rock_mesh.radius = 0.55
-	rock_mesh.height = 0.75
+	rock_mesh.height = 0.72
 	rock_mesh.radial_segments = 9
 	rock_mesh.rings = 5
-	var rock_mat := _mat(Color(0.36, 0.33, 0.30), 0.88)
+	var rock_mat := _mat(Color(0.28, 0.31, 0.35), 0.72)
 	rock_mat.normal_enabled = true
 	rock_mat.normal_texture = tex_stone_normal
-	rock_mat.normal_scale = 1.2
-	var rock_xforms := _multi_transforms(36, 6.5, 36.0, 0.55, 1.75, 505, 5.4)
+	rock_mat.normal_scale = 1.3
+	var rock_xforms := _multi_transforms(42, 6.2, 36.0, 0.55, 1.75, 505, 5.3)
 	for i in rock_xforms.size():
-		rock_xforms[i].origin.y = 0.08
+		rock_xforms[i].origin.y = 0.06
 	_spawn_mm(rock_mesh, rock_mat, rock_xforms, true)
 
-	# --- Sculpted 360° Mountain Horizon Ring ---
+	# --- Snow-Capped RDR2 Mountain Ridge Ring ---
 	_build_mountain_ring()
 
-	# --- Golden-Hour Drifting Dust Motes / Fireflies ---
-	dust_motes = CPUParticles3D.new()
-	dust_motes.position = Vector3(0.0, 2.2, -3.5)
-	dust_motes.amount = 52
-	dust_motes.lifetime = 6.5
-	dust_motes.preprocess = 3.0
-	dust_motes.emission_shape = CPUParticles3D.EMISSION_SHAPE_BOX
-	dust_motes.emission_box_extents = Vector3(13.0, 3.0, 14.0)
-	dust_motes.gravity = Vector3(0.0, 0.04, 0.0)
-	dust_motes.initial_velocity_min = 0.12
-	dust_motes.initial_velocity_max = 0.38
-	dust_motes.direction = Vector3(1.0, 0.25, 0.4)
-	dust_motes.spread = 180.0
-	dust_motes.scale_amount_min = 0.6
-	dust_motes.scale_amount_max = 1.4
-	var mote_mesh := SphereMesh.new()
-	mote_mesh.radius = 0.024
-	mote_mesh.height = 0.048
-	mote_mesh.radial_segments = 6
-	mote_mesh.rings = 3
-	var mote_mat := StandardMaterial3D.new()
-	mote_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	mote_mat.albedo_color = Color(1.0, 0.86, 0.52, 0.85)
-	mote_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	mote_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
-	mote_mesh.material = mote_mat
-	dust_motes.mesh = mote_mesh
-	add_child(dust_motes)
+	# --- Soaring Circling Ravens / Hawks ---
+	_spawn_birds()
+
+	# --- Animated Falling Snow Flurries ---
+	snow_flurries = CPUParticles3D.new()
+	snow_flurries.position = Vector3(0.0, 7.5, -2.0)
+	snow_flurries.amount = 140
+	snow_flurries.lifetime = 6.0
+	snow_flurries.preprocess = 4.0
+	snow_flurries.emission_shape = CPUParticles3D.EMISSION_SHAPE_BOX
+	snow_flurries.emission_box_extents = Vector3(18.0, 1.5, 18.0)
+	snow_flurries.direction = Vector3(0.65, -1.0, 0.35)
+	snow_flurries.spread = 22.0
+	snow_flurries.gravity = Vector3(0.22, -0.32, 0.12)
+	snow_flurries.initial_velocity_min = 0.85
+	snow_flurries.initial_velocity_max = 1.65
+	snow_flurries.scale_amount_min = 0.65
+	snow_flurries.scale_amount_max = 1.35
+	var flake_q := QuadMesh.new()
+	flake_q.size = Vector2(0.085, 0.085)
+	flake_q.material = _make_particle_quad_mat(tex_snowflake, Color(0.92, 0.96, 1.0, 0.78), false)
+	snow_flurries.mesh = flake_q
+	snow_flurries.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(snow_flurries)
+
+	# --- Rolling Low Ground Mist Wisps ---
+	ground_mist = CPUParticles3D.new()
+	ground_mist.position = Vector3(0.0, 0.9, -4.0)
+	ground_mist.amount = 22
+	ground_mist.lifetime = 12.0
+	ground_mist.preprocess = 8.0
+	ground_mist.emission_shape = CPUParticles3D.EMISSION_SHAPE_BOX
+	ground_mist.emission_box_extents = Vector3(20.0, 0.65, 22.0)
+	ground_mist.direction = Vector3(1.0, 0.0, 0.3)
+	ground_mist.spread = 15.0
+	ground_mist.gravity = Vector3.ZERO
+	ground_mist.initial_velocity_min = 0.35
+	ground_mist.initial_velocity_max = 0.75
+	ground_mist.scale_amount_min = 0.85
+	ground_mist.scale_amount_max = 1.55
+	var mist_ramp := Gradient.new()
+	mist_ramp.set_color(0, Color(0.76, 0.82, 0.88, 0.0))
+	mist_ramp.add_point(0.25, Color(0.76, 0.82, 0.88, 0.14))
+	mist_ramp.add_point(0.75, Color(0.76, 0.82, 0.88, 0.12))
+	mist_ramp.set_color(1, Color(0.76, 0.82, 0.88, 0.0))
+	ground_mist.color_ramp = mist_ramp
+	var mist_q := QuadMesh.new()
+	mist_q.size = Vector2(9.5, 4.2)
+	mist_q.material = _make_particle_quad_mat(tex_smoke_puff, Color(1, 1, 1, 1), false)
+	ground_mist.mesh = mist_q
+	ground_mist.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(ground_mist)
+
+	# --- Curling Woodsmoke Rising from Stone Chimney Top (1.08, 7.75, -4.94) ---
+	chimney_smoke = CPUParticles3D.new()
+	chimney_smoke.position = Vector3(1.08, 7.82, -4.94)
+	chimney_smoke.amount = 28
+	chimney_smoke.lifetime = 8.5
+	chimney_smoke.preprocess = 6.0
+	chimney_smoke.emission_shape = CPUParticles3D.EMISSION_SHAPE_SPHERE
+	chimney_smoke.emission_sphere_radius = 0.22
+	chimney_smoke.direction = Vector3(0.45, 1.0, 0.18)
+	chimney_smoke.spread = 14.0
+	chimney_smoke.gravity = Vector3(0.18, 0.12, 0.06)
+	chimney_smoke.initial_velocity_min = 0.55
+	chimney_smoke.initial_velocity_max = 0.95
+	var smoke_curve := Curve.new()
+	smoke_curve.add_point(Vector2(0.0, 0.35))
+	smoke_curve.add_point(Vector2(0.45, 0.95))
+	smoke_curve.add_point(Vector2(1.0, 1.85))
+	chimney_smoke.scale_amount_curve = smoke_curve
+	var smoke_ramp := Gradient.new()
+	smoke_ramp.set_color(0, Color(0.62, 0.66, 0.70, 0.0))
+	smoke_ramp.add_point(0.15, Color(0.62, 0.66, 0.70, 0.50))
+	smoke_ramp.add_point(0.65, Color(0.72, 0.76, 0.80, 0.28))
+	smoke_ramp.set_color(1, Color(0.76, 0.80, 0.84, 0.0))
+	chimney_smoke.color_ramp = smoke_ramp
+	var smoke_q := QuadMesh.new()
+	smoke_q.size = Vector2(1.5, 1.5)
+	smoke_q.material = _make_particle_quad_mat(tex_smoke_puff, Color(1, 1, 1, 1), false)
+	chimney_smoke.mesh = smoke_q
+	chimney_smoke.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(chimney_smoke)
 
 
 func _faces(mi: MeshInstance3D, xf: Transform3D, part: String) -> PackedVector3Array:
@@ -836,7 +989,6 @@ func _faces(mi: MeshInstance3D, xf: Transform3D, part: String) -> PackedVector3A
 			var b := xf * v[ix[i + 1]]
 			var c := xf * v[ix[i + 2]]
 			var m := (a + b + c) / 3.0
-			# real steps are replaced by smooth ramps
 			if part == "Interior" and m.x < -0.35 and m.z > -8.65 and m.z < -5.14 and m.y > 0.8 and m.y < 4.2:
 				continue
 			if part == "Porch" and m.x > 1.3 and m.x < 3.1 and m.z > 1.78 and m.y < 0.75:
@@ -878,41 +1030,43 @@ func _build_house() -> void:
 			m.cull_mode = BaseMaterial3D.CULL_DISABLED
 			var nm := m.resource_name.to_lower()
 			if nm in ["iron", "barrel_iron"]:
-				m.metallic = 0.88
-				m.roughness = 0.30
-				m.metallic_specular = 0.65
+				m.metallic = 0.90
+				m.roughness = 0.26
+				m.metallic_specular = 0.72
 			elif nm == "glass":
+				# Warm cozy hearth-glow windows contrasting vividly against cold mist!
 				m.roughness = 0.08
-				m.metallic = 0.18
+				m.metallic = 0.16
 				m.metallic_specular = 0.85
 				m.emission_enabled = true
-				m.emission = Color(1.0, 0.64, 0.28)
-				m.emission_energy_multiplier = 1.35
+				m.emission = Color(1.0, 0.58, 0.22)
+				m.emission_energy_multiplier = 1.65
 				glass_mats.append(m)
 			elif nm == "lamp":
-				m.roughness = 0.25
+				m.roughness = 0.22
 				m.emission_enabled = true
-				m.emission = Color(1.0, 0.72, 0.32)
-				m.emission_energy_multiplier = 4.2
+				m.emission = Color(1.0, 0.68, 0.26)
+				m.emission_energy_multiplier = 4.6
 				glass_mats.append(m)
 			elif nm.begins_with("stone") or nm == "mortar":
-				m.roughness = 0.84
+				m.roughness = 0.72
 				m.normal_texture = tex_stone_normal
-				m.normal_scale = 1.05
+				m.normal_scale = 1.15
 				stone_mats.append(m)
 			elif nm.begins_with("cloth"):
-				m.roughness = 0.96
+				m.roughness = 0.95
 			elif nm.begins_with("shingle"):
-				m.roughness = 0.86
-				m.normal_texture = tex_wood_normal
-				m.normal_scale = 0.85
-				wood_mats.append(m)
-			else:
-				# Rich sunlit cabin wood, trim, siding, barrels, bark
-				m.roughness = 0.66 if nm == "floor" else 0.74
+				m.roughness = 0.74
 				m.metallic_specular = 0.52
 				m.normal_texture = tex_wood_normal
-				m.normal_scale = 0.72
+				m.normal_scale = 0.95
+				wood_mats.append(m)
+			else:
+				# Damp weathered cabin timber catching cool overcast sky sheen
+				m.roughness = 0.58 if nm == "floor" else 0.66
+				m.metallic_specular = 0.56
+				m.normal_texture = tex_wood_normal
+				m.normal_scale = 0.78
 				wood_mats.append(m)
 
 		if part.begins_with("Door_"):
@@ -929,29 +1083,29 @@ func _build_house() -> void:
 		elif not part.contains("Roof"):
 			_body(_faces(mi, mi.global_transform, part), self)
 
-	# Smooth walking ramps: indoor stairs, rail guard, porch steps, annex steps
+	# Smooth walking ramps
 	_quad(Vector3(-1.95, 0.77, -8.86), Vector3(-0.45, 0.77, -8.86), Vector3(-0.45, 3.45, -5.19), Vector3(-1.95, 3.45, -5.19))
 	_quad(Vector3(-0.45, 0.9, -8.3), Vector3(-0.45, 1.9, -8.3), Vector3(-0.45, 4.4, -5.25), Vector3(-0.45, 3.4, -5.25))
 	_quad(Vector3(1.4, 0, 2.95), Vector3(3.0, 0, 2.95), Vector3(3.0, 0.77, 1.78), Vector3(1.4, 0.77, 1.78))
 	_quad(Vector3(3.2, 0, -15), Vector3(3.2, 0, -13.9), Vector3(1.98, 0.77, -13.9), Vector3(1.98, 0.77, -15))
 
-	# Warm flickering interior & porch lantern OmniLights
+	# Warm flickering cabin lanterns (stunning contrast against cold RDR2 exterior)
 	for p in [Vector3(0.0, 2.6, -2.5), Vector3(0.0, 2.6, -8.0), Vector3(0.3, 2.4, -13.0)]:
 		var l := OmniLight3D.new()
 		l.position = p
-		l.light_color = Color(1.0, 0.66, 0.32)
-		l.light_energy = 1.65
-		l.omni_range = 7.2
+		l.light_color = Color(1.0, 0.62, 0.26)
+		l.light_energy = 2.0
+		l.omni_range = 7.6
 		l.omni_attenuation = 1.35
 		add_child(l)
 		lamps.append(l)
 		lamp_bases.append(l.light_energy)
 
-	# Polished metallic golden keys with soft hover + warm gleam
+	# Polished golden keys gleaming brightly in the cold mist
 	var gold := _mat(Color(1.0, 0.80, 0.24), 0.16, 0.96)
 	gold.emission_enabled = true
-	gold.emission = Color(0.85, 0.56, 0.08)
-	gold.emission_energy_multiplier = 0.85
+	gold.emission = Color(0.95, 0.62, 0.10)
+	gold.emission_energy_multiplier = 1.05
 	for p in [Vector3(4.4, 1.05, 3.2), Vector3(0.6, 1.75, -14.0), Vector3(0.9, 4.15, -2.8)]:
 		var k := Node3D.new()
 		k.position = p
@@ -1073,7 +1227,7 @@ func _build_ui() -> void:
 	ui_layer = CanvasLayer.new()
 	add_child(ui_layer)
 
-	# --- Center Subtle Golden Reticle ---
+	# --- Center Subtle Reticle ---
 	var ret := TextureRect.new()
 	ret.texture = tex_reticle
 	ret.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
@@ -1179,7 +1333,7 @@ func _build_ui() -> void:
 	ui_layer.add_child(jump_lbl)
 	_anchor_rect(jump_lbl, 1.0, 1.0, -170, -36, 140, 24)
 
-	# --- Contextual Door Prompt Pill (lower center) ---
+	# --- Contextual Door Prompt Pill ---
 	door_prompt_panel = PanelContainer.new()
 	door_prompt_panel.add_theme_stylebox_override("panel", _pill_style(0.84, 0.95, 20))
 	door_prompt_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1196,7 +1350,7 @@ func _build_ui() -> void:
 
 	# --- Polished Graphics Settings Modal (Walnut Wood + Brushed Brass) ---
 	menu_overlay = ColorRect.new()
-	menu_overlay.color = Color(0.03, 0.02, 0.01, 0.58)
+	menu_overlay.color = Color(0.02, 0.03, 0.04, 0.62)
 	menu_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	menu_overlay.mouse_filter = Control.MOUSE_FILTER_STOP
 	menu_overlay.visible = false
@@ -1213,7 +1367,6 @@ func _build_ui() -> void:
 	panel_sb.content_margin_right = 26
 	panel_sb.content_margin_top = 20
 	panel_sb.content_margin_bottom = 20
-	# Crisp brass outer frame wrapped around wood panel
 	var frame := PanelContainer.new()
 	var frame_sb := _pill_style(0.95, 1.0, 20)
 	frame_sb.content_margin_left = 4
@@ -1262,13 +1415,13 @@ func _build_ui() -> void:
 	vbox.add_child(grid)
 
 	toggle_shadows = _make_toggle("Sun Shadows", opt_shadows, grid, func(v: bool) -> void: opt_shadows = v; _apply_settings(true))
-	toggle_bloom = _make_toggle("Bloom & Sun Haze", opt_bloom, grid, func(v: bool) -> void: opt_bloom = v; _apply_settings(true))
-	toggle_reflections = _make_toggle("Reflections", opt_reflections, grid, func(v: bool) -> void: opt_reflections = v; _apply_settings(true))
-	toggle_wind = _make_toggle("Wind & Dust Motes", opt_wind, grid, func(v: bool) -> void: opt_wind = v; _apply_settings(true))
+	toggle_bloom = _make_toggle("Bloom & Mist", opt_bloom, grid, func(v: bool) -> void: opt_bloom = v; _apply_settings(true))
+	toggle_reflections = _make_toggle("Wet Reflections", opt_reflections, grid, func(v: bool) -> void: opt_reflections = v; _apply_settings(true))
+	toggle_wind = _make_toggle("Snow, Smoke & Wind", opt_wind, grid, func(v: bool) -> void: opt_wind = v; _apply_settings(true))
 	toggle_fps60 = _make_toggle("Lock 60 FPS", opt_cap_60, grid, func(v: bool) -> void: opt_cap_60 = v; _apply_settings(true))
 
 	var note := Label.new()
-	note.text = "RTX mode uses baked sky probes & golden-hour shaders for 60 FPS."
+	note.text = "Cold alpine RDR2 lighting with baked sky probes tuned for 60 FPS."
 	note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	note.add_theme_font_size_override("font_size", 15)
 	note.add_theme_color_override("font_color", Color(0.86, 0.78, 0.62, 0.85))
@@ -1318,13 +1471,13 @@ func _open_menu(show_it: bool) -> void:
 func _apply_preset(q: int) -> void:
 	quality = q
 	match q:
-		0: # Low
+		0:
 			opt_shadows = false; opt_bloom = false; opt_reflections = false; opt_wind = false
-		1: # Mid
+		1:
 			opt_shadows = true; opt_bloom = false; opt_reflections = true; opt_wind = true
-		2: # High
+		2:
 			opt_shadows = true; opt_bloom = true; opt_reflections = true; opt_wind = true
-		3: # RTX Cinema (tuned for 60 FPS on modern Android!)
+		3:
 			opt_shadows = true; opt_bloom = true; opt_reflections = true; opt_wind = true
 	_sync_menu_ui()
 	_apply_settings(true)
@@ -1332,8 +1485,7 @@ func _apply_preset(q: int) -> void:
 
 func _sync_menu_ui() -> void:
 	for i in preset_btns.size():
-		var sb := _btn_style(i == quality)
-		preset_btns[i].add_theme_stylebox_override("normal", sb)
+		preset_btns[i].add_theme_stylebox_override("normal", _btn_style(i == quality))
 		preset_btns[i].add_theme_stylebox_override("hover", _btn_style(true))
 		preset_btns[i].add_theme_stylebox_override("pressed", _btn_style(true))
 	if toggle_shadows: toggle_shadows.set_pressed_no_signal(opt_shadows)
@@ -1346,7 +1498,6 @@ func _sync_menu_ui() -> void:
 func _apply_settings(save := true) -> void:
 	var vp := get_viewport()
 	vp.scaling_3d_scale = [0.62, 0.78, 0.90, 1.0][quality]
-	# Keep MSAA off on Low/Mid for guaranteed 60 FPS; 2X on RTX only if phone handles it
 	vp.msaa_3d = Viewport.MSAA_2X if quality == 3 else Viewport.MSAA_DISABLED
 	Engine.max_fps = 60 if opt_cap_60 else 0
 
@@ -1360,27 +1511,28 @@ func _apply_settings(save := true) -> void:
 
 	env.glow_enabled = opt_bloom
 	env.fog_enabled = quality >= 1
-	env.fog_sun_scatter = 0.65 if opt_bloom else 0.15
+	env.fog_density = 0.0115 if opt_bloom else 0.0065
+	env.fog_sun_scatter = 0.42 if opt_bloom else 0.12
 	env.adjustment_enabled = quality >= 1
-	env.ambient_light_energy = 0.85 if not opt_reflections else 0.72
+	env.ambient_light_energy = 0.95 if not opt_reflections else 0.85
 
 	probe_ext.visible = opt_reflections
 	probe_int.visible = opt_reflections
 
 	grass.multimesh.visible_instance_count = mini([600, 2000, 3400, 4800][quality], grass.multimesh.instance_count)
-	dust_motes.visible = opt_wind and quality >= 1
-	dust_motes.emitting = opt_wind and quality >= 1
+	shrubs_mm.visible = quality >= 1
 
-	if grass_shader_mat:
-		grass_shader_mat.set_shader_parameter("wind_strength", 0.13 if opt_wind else 0.0)
-	if pine_foliage_mat:
-		pine_foliage_mat.set_shader_parameter("wind_amp", 0.11 if opt_wind else 0.0)
-	if oak_foliage_mat:
-		oak_foliage_mat.set_shader_parameter("wind_amp", 0.14 if opt_wind else 0.0)
+	var anim_on := opt_wind and quality >= 1
+	snow_flurries.visible = anim_on
+	snow_flurries.emitting = anim_on
+	ground_mist.visible = anim_on and opt_bloom
+	ground_mist.emitting = anim_on and opt_bloom
+	chimney_smoke.visible = opt_wind
+	chimney_smoke.emitting = opt_wind
 
 	for i in lamps.size():
 		lamps[i].visible = quality >= 1
-		lamps[i].shadow_enabled = false # keep 60 FPS steady on Mobile Vulkan
+		lamps[i].shadow_enabled = false
 	for m in wood_mats:
 		m.normal_enabled = quality >= 2
 	for m in stone_mats:
@@ -1455,7 +1607,6 @@ func _input(event: InputEvent) -> void:
 			if event.index == look_id:
 				look_id = -1
 		elif _point_in_hud(event.position):
-			# Let TextureButtons handle their own tap cleanly
 			return
 		elif event.position.x < get_viewport().get_visible_rect().size.x * 0.45:
 			move_id = event.index
@@ -1499,7 +1650,7 @@ func _physics_process(delta: float) -> void:
 func _process(delta: float) -> void:
 	elapsed += delta
 
-	# Live FPS Counter (updated twice per second for crisp readability)
+	# Live FPS Counter
 	fps_accum += delta
 	fps_frames += 1
 	if fps_accum >= 0.45:
@@ -1514,13 +1665,41 @@ func _process(delta: float) -> void:
 		fps_accum = 0.0
 		fps_frames = 0
 
-	# Organic warm lantern flicker
+	# Breathing alpine wind gusts driving trees, shrubs & grass together!
+	var gust := 1.0 + sin(elapsed * 0.42) * 0.35 + sin(elapsed * 1.15) * 0.14
+	var w_mul := gust if opt_wind else 0.0
+	if grass_shader_mat:
+		grass_shader_mat.set_shader_parameter("wind_strength", 0.16 * w_mul)
+	if pine_foliage_mat:
+		pine_foliage_mat.set_shader_parameter("wind_amp", 0.14 * w_mul)
+	if oak_foliage_mat:
+		oak_foliage_mat.set_shader_parameter("wind_amp", 0.17 * w_mul)
+	if shrub_foliage_mat:
+		shrub_foliage_mat.set_shader_parameter("wind_amp", 0.18 * w_mul)
+
+	# Animate soaring mountain ravens/hawks circling high over the cold valley
+	for b in birds:
+		var ang: float = elapsed * b.speed + b.phase
+		var rad: float = b.radius
+		var pos := Vector3(cos(ang) * rad, b.height + sin(elapsed * 0.8 + b.phase) * 1.8, sin(ang) * rad - 5.0)
+		var next_ang := ang + (0.08 if b.speed > 0.0 else -0.08)
+		var next_pos := Vector3(cos(next_ang) * rad, pos.y, sin(next_ang) * rad - 5.0)
+		var bn: Node3D = b.node
+		bn.position = pos
+		bn.look_at(next_pos, Vector3.UP)
+		# Alternate flapping and gliding like real ravens
+		var glide := smoothstep(-0.15, 0.45, sin(elapsed * 0.55 + b.phase))
+		var flap := sin(elapsed * b.flap + b.phase) * 0.58 * glide
+		(b.lw as Node3D).rotation.z = flap
+		(b.rw as Node3D).rotation.z = -flap
+
+	# Organic warm cabin lantern flicker
 	if quality >= 1:
 		for i in lamps.size():
 			var fl := 1.0 + sin(elapsed * 7.3 + i * 2.1) * 0.06 + sin(elapsed * 13.7 + i * 4.3) * 0.03
 			lamps[i].light_energy = lamp_bases[i] * fl
 
-	# Detect nearest cabin door (generous range so controls feel effortless!)
+	# Detect nearest cabin door
 	near_door = {}
 	var best_d := 999.0
 	for d in doors:
@@ -1530,7 +1709,7 @@ func _process(delta: float) -> void:
 			best_d = dist
 			near_door = d
 
-	# Always-visible Door button dynamically swaps icon + glows when in range!
+	# Always-visible Door button dynamically swaps icon + glows in range
 	if not near_door.is_empty():
 		var is_open: bool = near_door.open
 		door_btn.texture_normal = tex_door_open if is_open else tex_door_closed
@@ -1545,7 +1724,7 @@ func _process(delta: float) -> void:
 		door_btn_label.text = "DOOR"
 		door_btn_ring.visible = false
 
-	# Lower-center contextual prompt badge
+	# Contextual prompt pill
 	if door_notice_timer > 0.0:
 		door_notice_timer -= delta
 		door_prompt_panel.visible = true
@@ -1557,7 +1736,7 @@ func _process(delta: float) -> void:
 	else:
 		door_prompt_panel.visible = false
 
-	# Spin & float golden keys, check pickup
+	# Spin & float golden keys
 	for i in keys.size():
 		var k := keys[i]
 		if not k.visible:
