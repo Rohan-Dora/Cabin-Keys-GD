@@ -3,3 +3,6 @@
 /android/
 build/
 logs/
+*.keystore
+*.jks
+*.p12
