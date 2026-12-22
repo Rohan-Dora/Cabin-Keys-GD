@@ -75,7 +75,11 @@ jobs:
         run: |
           mkdir -p build
           godot --headless --import || true
-          godot --headless --export-release "${PRESET_NAME}" build/game.apk
+          godot --headless --export-release "${PRESET_NAME}" build/game.apk 2>&1 | tee "$RUNNER_TEMP/export.log"
+          if grep -qE "SCRIPT ERROR:|Failed to load script" "$RUNNER_TEMP/export.log"; then
+            echo "::error::GDScript parse/load error detected during export!"
+            exit 1
+          fi
           test -s build/game.apk
           "$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --print-certs build/game.apk
 

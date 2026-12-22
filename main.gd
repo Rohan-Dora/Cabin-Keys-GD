@@ -410,20 +410,20 @@ func _add_tube(st: SurfaceTool, pts: Array, radii: Array, segs: int, v_scale: fl
 
 
 func _add_curved_card(st: SurfaceTool, xf: Transform3D, width: float, length: float, arch: float, v_fold: float) -> void:
-	var us := [0.0, 0.5, 1.0]
-	var vs := [0.0, 0.5, 1.0]
+	var us: Array[float] = [0.0, 0.5, 1.0]
+	var vs: Array[float] = [0.0, 0.5, 1.0]
 	var grid: Array = []
 	var ngrid: Array = []
 	for iy in 3:
 		var row: Array[Vector3] = []
 		var nrow: Array[Vector3] = []
 		var t_len: float = 1.0 - vs[iy]
-		var droop_y := -arch * (t_len * t_len)
+		var droop_y: float = -arch * (t_len * t_len)
 		for ix in 3:
-			var side := (us[ix] - 0.5) * 2.0
-			var lx := side * width * 0.5
-			var lz := t_len * length
-			var ly := droop_y + absf(side) * v_fold
+			var side: float = (us[ix] - 0.5) * 2.0
+			var lx: float = side * width * 0.5
+			var lz: float = t_len * length
+			var ly: float = droop_y + absf(side) * v_fold
 			row.append(xf * Vector3(lx, ly, lz))
 			var n_local := Vector3(-side * 0.25, 0.94, -0.20 * t_len).normalized()
 			nrow.append((xf.basis * n_local).normalized())
@@ -495,7 +495,8 @@ func _build_pine_meshes() -> Array:
 		for bi in n_b:
 			var a := base_a + TAU * float(bi) / float(n_b) + rng.randf_range(-0.18, 0.18)
 			var y: float = t.y + rng.randf_range(-0.22, 0.22)
-			var basis := Basis(Vector3.UP, a) * Basis(Vector3.RIGHT, t.pitch + rng.randf_range(-0.10, 0.10)) * Basis(Vector3.FORWARD, rng.randf_range(-0.14, 0.14))
+			var t_pitch: float = t.pitch
+			var basis := Basis(Vector3.UP, a) * Basis(Vector3.RIGHT, t_pitch + rng.randf_range(-0.10, 0.10)) * Basis(Vector3.FORWARD, rng.randf_range(-0.14, 0.14))
 			_add_curved_card(st_leaf, Transform3D(basis, Vector3(0.0, y, 0.0)), t.w * rng.randf_range(0.88, 1.14), t.l * rng.randf_range(0.88, 1.12), t.arch, 0.24)
 	for ci in 3:
 		var cb := Basis(Vector3.UP, TAU * float(ci) / 3.0) * Basis(Vector3.RIGHT, -1.42)
@@ -1621,8 +1622,8 @@ func _input(event: InputEvent) -> void:
 			look_id = event.index
 	elif event is InputEventScreenDrag:
 		if event.index == move_id:
-			var delta_v := (event.position - move_from)
-			var clamped := delta_v.limit_length(74.0)
+			var delta_v: Vector2 = event.position - move_from
+			var clamped: Vector2 = delta_v.limit_length(74.0)
 			stick = clamped / 74.0
 			joy_knob.position = move_from + clamped - Vector2(34, 34)
 		elif event.index == look_id:
@@ -1679,17 +1680,21 @@ func _process(delta: float) -> void:
 
 	# Animate soaring mountain ravens/hawks circling high over the cold valley
 	for b in birds:
-		var ang: float = elapsed * b.speed + b.phase
+		var b_speed: float = b.speed
+		var b_phase: float = b.phase
+		var b_height: float = b.height
+		var b_flap: float = b.flap
 		var rad: float = b.radius
-		var pos := Vector3(cos(ang) * rad, b.height + sin(elapsed * 0.8 + b.phase) * 1.8, sin(ang) * rad - 5.0)
-		var next_ang := ang + (0.08 if b.speed > 0.0 else -0.08)
+		var ang: float = elapsed * b_speed + b_phase
+		var pos := Vector3(cos(ang) * rad, b_height + sin(elapsed * 0.8 + b_phase) * 1.8, sin(ang) * rad - 5.0)
+		var next_ang: float = ang + (0.08 if b_speed > 0.0 else -0.08)
 		var next_pos := Vector3(cos(next_ang) * rad, pos.y, sin(next_ang) * rad - 5.0)
 		var bn: Node3D = b.node
 		bn.position = pos
 		bn.look_at(next_pos, Vector3.UP)
 		# Alternate flapping and gliding like real ravens
-		var glide := smoothstep(-0.15, 0.45, sin(elapsed * 0.55 + b.phase))
-		var flap := sin(elapsed * b.flap + b.phase) * 0.58 * glide
+		var glide: float = smoothstep(-0.15, 0.45, sin(elapsed * 0.55 + b_phase))
+		var flap: float = sin(elapsed * b_flap + b_phase) * 0.58 * glide
 		(b.lw as Node3D).rotation.z = flap
 		(b.rw as Node3D).rotation.z = -flap
 
@@ -1731,7 +1736,7 @@ func _process(delta: float) -> void:
 		door_prompt_label.text = door_notice_text
 	elif not near_door.is_empty():
 		door_prompt_panel.visible = true
-		var verb := "Close" if near_door.open else "Open"
+		var verb: String = "Close" if near_door.open else "Open"
 		door_prompt_label.text = "%s %s  •  Tap DOOR" % [verb, near_door.name]
 	else:
 		door_prompt_panel.visible = false
